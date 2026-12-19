@@ -133,6 +133,21 @@
     return null;
   }
 
+  function getLocalTurn(turn, ownerId) {
+    if (!conversationId || !ownerId.startsWith('local-chatgpt:') || !turn) return null;
+    const committed = getCommittedFiber(turn);
+    // After the route is promoted, the mounted transcript can keep its local ID.
+    // Use the committed shell's pairing of that ID and the saved route ID.
+    for (let fiber = committed; fiber; fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (ownValue(props, 'conversationId') === ownerId && ownValue(props, 'scrollStateConversationId') === conversationId) {
+        const info = getTurnEntry(committed, ownerId);
+        return info && { committed, info };
+      }
+    }
+    return null;
+  }
+
   function isSnapshotCandidate(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     return Object.prototype.hasOwnProperty.call(value, 'renderedConversation') && Object.prototype.hasOwnProperty.call(value, 'renderedTurns');
@@ -140,15 +155,17 @@
 
   function findLiveSnapshot(committedFiber, turnInfo) {
     const candidates = [];
-    let remaining = 2048;
+    let remaining = 8192;
     const addCandidate = (value) => {
       if (isSnapshotCandidate(value)) {
         candidates.push(value);
       }
     };
     const inspectMemoCache = (memoData) => {
-      if (!Array.isArray(memoData) || memoData.length > 32) return true;
+      if (!Array.isArray(memoData)) return true;
       for (const row of memoData) {
+        // Large compiler caches still share the same bounded search budget.
+        if (--remaining < 0) return false;
         if (!Array.isArray(row) || row.length > 1024) continue;
         for (const value of row) {
           if (--remaining < 0) return false;
@@ -286,8 +303,6 @@
       // In the new transcript, the role heading is a sibling of the selection
       // container. Insert into the visible container, never into that sr-only heading.
       const element = candidate.matches(SELECTION_SELECTOR) ? candidate : (candidate.querySelector(SELECTION_SELECTOR) ?? candidate);
-      const ownerId = element.getAttribute('data-chatgpt-selection-conversation-id');
-      if (ownerId && ownerId !== conversationId) continue;
       const unit = element.closest(SEARCH_SELECTOR) ?? element;
       const roleElement = element.matches(ROLE_SELECTOR) ? element : (element.closest(ROLE_SELECTOR) ?? element.querySelector(ROLE_SELECTOR) ?? unit.querySelector(ROLE_SELECTOR));
       const role = roleElement?.getAttribute('data-message-author-role') ?? roleElement?.getAttribute('data-conversation-role');
@@ -298,9 +313,15 @@
       const searchIds = (unit.getAttribute('data-chatgpt-search-message-ids') ?? '').split(/\s+/).filter(Boolean);
       const id = directId || searchIds.at(-1);
       if (!id || seen.has(id) || element.closest('[hidden], [aria-hidden="true"]')) continue;
+      const ownerId = element.getAttribute('data-chatgpt-selection-conversation-id');
+      let localTurn;
+      if (ownerId && ownerId !== conversationId) {
+        localTurn = getLocalTurn(element.closest('[data-turn-key]'), ownerId);
+        if (!localTurn) continue;
+      }
       const ids = [...new Set([id, ...searchIds])];
       seen.add(id);
-      messages.push({ id, ids, element });
+      messages.push({ id, ids, element, localTurn });
     }
     return messages;
   }
@@ -336,9 +357,9 @@
       const turn = message.element.closest('[data-turn-key]');
       if (!turn) continue;
       if (!turnCache.has(turn)) {
-        const committed = getCommittedFiber(turn);
+        const committed = message.localTurn?.committed ?? getCommittedFiber(turn);
         if (committed) liveDiagnostics.committedTurnCount++;
-        const info = committed && getTurnEntry(committed, conversationId);
+        const info = message.localTurn?.info ?? (committed && getTurnEntry(committed, conversationId));
         if (info) liveDiagnostics.entryCount++;
         let snapshot = null;
         if (info) {

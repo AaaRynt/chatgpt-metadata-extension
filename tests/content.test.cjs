@@ -110,7 +110,13 @@ function setup({ path = '/c/A', nodes = [message('a')], fetch = () => response(c
   const root = new Element();
   nodes.forEach((node) => root.appendChild(node));
   const listeners = new Map();
+  const location = { pathname: path, origin: 'https://chatgpt.com', href: 'https://chatgpt.com' + path };
+  const navigate = (_state, _title, url) => {
+    const next = new URL(url, location.href);
+    Object.assign(location, { pathname: next.pathname, href: next.href });
+  };
   const window = {
+    history: { pushState: navigate, replaceState: navigate },
     fetch: async (...args) => {
       calls.push(args);
       return fetch(...args);
@@ -145,7 +151,7 @@ function setup({ path = '/c/A', nodes = [message('a')], fetch = () => response(c
   const context = vm.createContext({
     window,
     document,
-    location: { pathname: path, origin: 'https://chatgpt.com', href: 'https://chatgpt.com' + path },
+    location,
     URL,
     Request,
     AbortController,
@@ -201,7 +207,7 @@ function savedTranscript() {
   return fixture.nodes.map(fromNode);
 }
 
-function makeLiveTurn(number = 30, { finalTime = 1790812800, model = 'gpt-6-pro' } = {}) {
+function makeLiveTurn(number = 30, { finalTime = 1790812800, model = 'gpt-6-pro', ownerId = 'A', scrollStateConversationId } = {}) {
   const mapping = { root: { id: 'root', parent: null, message: null } };
   let parent = 'root';
   for (let i = 1; i <= number; i++) {
@@ -221,25 +227,27 @@ function makeLiveTurn(number = 30, { finalTime = 1790812800, model = 'gpt-6-pro'
   units[1].attributes['data-chatgpt-search-message-ids'] = `r${number} a${number}`;
   const surface = units[1].querySelector('[data-chatgpt-selection-message-id]');
   surface.attributes['data-chatgpt-selection-message-id'] = `a${number}`;
-  surface.attributes['data-chatgpt-selection-conversation-id'] = 'A';
+  surface.attributes['data-chatgpt-selection-conversation-id'] = ownerId;
   units.forEach((unit) => turn.appendChild(unit));
   const items = [
     { type: 'user-message', messageId: `u${number}` },
     { type: 'assistant-message', phase: 'analysis', messageId: `r${number}` },
     { type: 'assistant-message', phase: 'final_answer', messageId: `a${number}`, latestMessageId: `a${number}` },
   ];
-  const entry = { id: `u${number}`, conversationId: 'A', turn: { items } };
+  const entry = { id: `u${number}`, conversationId: ownerId, turn: { items } };
   const snapshot = { renderedConversation: { mapping, current_node: parent }, renderedTurns: [entry] };
   const host = { memoizedProps: {}, return: null };
   const component = { memoizedProps: { entry }, return: null, child: host };
-  const owner = { memoizedProps: { conversationId: 'A' }, memoizedState: { memoizedState: snapshot, next: null }, child: component, return: null };
-  const root = { tag: 3, child: owner, return: null, stateNode: null };
+  const owner = { memoizedProps: { conversationId: ownerId }, memoizedState: { memoizedState: snapshot, next: null }, child: component, return: null };
+  const shell = { memoizedProps: { conversationId: ownerId, scrollStateConversationId }, child: owner, return: null };
+  const root = { tag: 3, child: shell, return: null, stateNode: null };
   root.stateNode = { current: root };
-  owner.return = root;
+  shell.return = root;
+  owner.return = shell;
   component.return = owner;
   host.return = component;
   turn.__reactFiber$fixture = host;
-  return { turn, surface, mapping, entry, snapshot, host, component, owner, root };
+  return { turn, surface, mapping, entry, snapshot, host, component, owner, shell, root };
 }
 
 function flatMessages(first, last, { parentLinks = false } = {}) {
@@ -502,6 +510,76 @@ test('new live answer anchors to canonical ancestry and survives render-window r
   env.root.appendChild(newer.turn);
   env.api.updateMetadata();
   assert.match(badge(newer.surface).textContent, / · 3$/);
+  assert.equal(env.calls.length, 1);
+});
+
+test('a new conversation renders its local transcript through generation, completion, subsequent turns, and refresh', async () => {
+  const localScope = { ownerId: 'local-chatgpt:draft', scrollStateConversationId: 'A' };
+  const first = makeLiveTurn(1, { ...localScope, finalTime: null, model: 'gpt-5-6-thinking' });
+  // The local transcript shell has compiler memo caches larger than the old scan limits.
+  first.owner.memoizedState = null;
+  first.owner.updateQueue = { memoCache: { data: [...Array.from({ length: 40 }, () => Array(60)), [first.snapshot]] } };
+  const saved = flatMessages(1, 3);
+  const env = setup({ path: '/', nodes: [], fetch: () => response(historyPage(saved.slice(0, 4), false, 'start', 'a1')) });
+  assert.equal(diagnostics(env).visibleAssistantCount, 0);
+  assert.equal(env.calls.length, 0);
+
+  // The host assigns a route while keeping the transcript mounted under its local ID.
+  env.context.window.history.replaceState(null, '', '/c/A');
+  env.root.appendChild(first.turn);
+  env.mutate(env.root, 'childList', [first.turn]);
+  await env.advance(100);
+  assert.equal(badge(first.surface)?.textContent, 'GPT-5.6 Thinking');
+  assert.equal(diagnostics(env).cachedNumberedMessageCount, 0);
+
+  first.mapping.a1.message = saved[3];
+  env.mutate(first.surface);
+  await env.advance(100);
+  assert.equal(badge(first.surface)?.textContent, `GPT-6 Pro · ${env.api.formatTimestamp(saved[3].create_time * 1000)}`);
+  assert.equal(env.calls.length, 0);
+  const host = await observe(env);
+  assert.equal((await host.json()).current_node, 'a1');
+  assert.match(badge(first.surface)?.textContent, / · 1$/);
+  assert.equal(diagnostics(env).historyComplete, true);
+
+  const later = [];
+  for (const number of [2, 3]) {
+    const turn = makeLiveTurn(number, { ...localScope, finalTime: saved[number * 4 - 1].create_time });
+    env.root.appendChild(turn.turn);
+    env.mutate(env.root, 'childList', [turn.turn]);
+    await env.advance(100);
+    later.push(turn);
+  }
+  const beforeRefresh = [first, ...later].map(({ surface }) => badge(surface)?.textContent);
+  beforeRefresh.forEach((value, index) => assert.match(value, new RegExp(` · ${index + 1}$`)));
+  assert.equal(env.calls.length, 1);
+
+  const loaded = setup({ nodes: [message('a1'), message('a2'), message('a3')], fetch: () => response(historyPage(saved, false, 'start', 'a3')) });
+  await observe(loaded);
+  assert.deepEqual(loaded.root.childNodes.map((node) => badge(node)?.textContent), beforeRefresh);
+  assert.equal(loaded.calls.length, 1);
+});
+
+test('the local transcript requires a committed route binding and stays isolated across SPA navigation', async () => {
+  const live = makeLiveTurn(1, { ownerId: 'local-chatgpt:draft', scrollStateConversationId: 'B' });
+  const env = setup({ nodes: [live.turn], fetch: () => response(historyPage(flatMessages(1, 1), false, 'start', 'a1')) });
+  await observe(env);
+  assert.equal(diagnostics(env).largestCanonicalAnswerNumber, 1);
+  assert.equal(badge(live.surface), null);
+
+  live.shell.memoizedProps.scrollStateConversationId = 'A';
+  env.mutate(live.surface);
+  await env.advance(100);
+  assert.match(badge(live.surface)?.textContent, / · 1$/);
+
+  env.context.window.history.pushState(null, '', '/c/B');
+  await env.advance(100);
+  assert.equal(badge(live.surface), null);
+  assert.equal(diagnostics(env).cachedNumberedMessageCount, 0);
+
+  env.context.window.history.pushState(null, '', '/c/A');
+  await env.advance(100);
+  assert.match(badge(live.surface)?.textContent, / · 1$/);
   assert.equal(env.calls.length, 1);
 });
 
